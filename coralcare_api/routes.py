@@ -7,7 +7,8 @@ Module -> endpoints (proposal Table 5.2):
   FR5 Coral Mapping (GPS + SST)        /api/predict (SST lookup), /api/map, /api/map/zones
   FR6 History & Records     /api/records
   FR7 Dashboard & Analytics /api/dashboard, /api/admin/stats
-  FR8 Admin Management      /api/admin/*  (dashboard, record review, users, announcements, export)
+  FR8 Admin Management      /api/admin/*  (dashboard, record review, users, announcements, CSV export,
+                            PDF report)
   Announcements             /api/announcements
 """
 import csv
@@ -31,11 +32,19 @@ from .security import audit, rate_limit
 from .validators import (check_code, check_email, check_name, check_password, check_phone, clean_text,
                          normalise_email, normalise_phone)
 from .sst import get_sst
+from .classifier import CORAL_REJECT, CORAL_UNSURE
 
 api = Blueprint("api", __name__)
 ALLOWED_EXT = {"jpg", "jpeg", "png"}
 LABELS = ("Healthy Coral", "Bleached Coral")
 REVIEW_STATUSES = ("Pending", "Verified", "Rejected")
+# the administrator chooses the reason for a review decision from a fixed list; only the comment is free text
+REVIEW_REASONS = {
+    "Verified": ("Healthy colour and tissue clearly visible", "Pale or white colour clearly visible",
+                 "Partial bleaching visible", "AI result corrected after checking the photo"),
+    "Rejected": ("Photo is blurry or too dark", "Coral is not clearly visible", "Not a coral photo",
+                 "Duplicate observation", "Location is incorrect"),
+}
 LEVELS = ("Info", "Warning", "Alert")
 FINAL = "COALESCE(r.reviewed_label, r.prediction)"   # label after expert review, else the model's label
 
@@ -77,6 +86,8 @@ def _record_json(r):
         "review_status": r.get("review_status") or "Pending",
         "reviewed_label": r.get("reviewed_label"),
         "review_note": r.get("review_note"),
+        "review_reason": r.get("review_reason"),
+        "ai_explanation": r.get("ai_explanation"),
         "reviewed_at": _fmt_dt(r.get("reviewed_at")),
         "final_label": r.get("reviewed_label") or r["prediction"],
         **({"user_name": r["full_name"]} if "full_name" in r else {}),
@@ -92,7 +103,7 @@ def _user_json(u):
 
 
 RECORD_COLS = """r.record_id, r.user_id, r.image_path, r.prediction, r.confidence, r.upload_date,
-                  r.site_name, r.notes, r.review_status, r.reviewed_label, r.review_note, r.reviewed_at,
+                  r.site_name, r.notes, r.review_status, r.reviewed_label, r.review_note, r.reviewed_at, r.review_reason, r.ai_explanation,
                   l.latitude, l.longitude, l.sea_surface_temperature"""
 RECORD_SELECT = ("SELECT " + RECORD_COLS +
                  " FROM coral_record r LEFT JOIN coral_location l ON l.record_id = r.record_id")
@@ -426,7 +437,18 @@ def predict():
     if min(img.size) < MIN_SIDE:
         return _err(f"The image is too small. Please use a photo of at least {MIN_SIDE} x {MIN_SIDE} pixels.")
 
-    label, conf = current_app.extensions["classifier"].predict(img)
+    clf = current_app.extensions["classifier"]
+    if hasattr(clf, "analyse"):
+        a = clf.analyse(img)
+    else:
+        label, conf = clf.predict(img)
+        a = {"label": label, "confidence": conf, "coral_score": None, "explanation": None}
+    label, conf, score = a["label"], a["confidence"], a["coral_score"]
+    if score is not None and score < CORAL_REJECT:
+        return _err("This photo does not look like a coral. Please take a clear, close photo of a coral "
+                    "and try again.", 422)
+    coral_check = "unknown" if score is None else ("uncertain" if score < CORAL_UNSURE else "ok")
+    explanation = a["explanation"]
     lat = _float_or_none(request.form.get("latitude"))
     lon = _float_or_none(request.form.get("longitude"))
     if (lat is None) != (lon is None):
@@ -442,12 +464,14 @@ def predict():
     clean.thumbnail((1600, 1600))
     clean.save(os.path.join(pending, image_id + ".jpg"), "JPEG", quality=88)
     meta = {"user_id": g.account_id, "prediction": label, "confidence": conf,
-            "latitude": lat, "longitude": lon, "sst": sst, "timestamp": _now()}
+            "latitude": lat, "longitude": lon, "sst": sst, "timestamp": _now(),
+            "explanation": explanation["summary"] if explanation else None}
     with open(os.path.join(pending, image_id + ".json"), "w") as fh:
         json.dump(meta, fh)
     return jsonify(image_id=image_id, prediction=label, confidence=round(conf, 4),
                    latitude=lat, longitude=lon, sst=sst, sst_source=sst_source,
-                   timestamp=meta["timestamp"])
+                   timestamp=meta["timestamp"], explanation=explanation, coral_check=coral_check,
+                   coral_score=None if score is None else round(score, 3))
 
 
 # ---------------------------------------------------------------- FR6 history & records
@@ -471,10 +495,11 @@ def save_record():
     db = get_db()
     try:
         rid = db.execute("INSERT INTO coral_record (user_id, image_path, prediction, confidence, upload_date, "
-                         "site_name, notes, review_status) VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending')",
+                         "site_name, notes, review_status, ai_explanation) VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', ?)",
                          (g.account_id, f"images/{image_id}.jpg", meta["prediction"],
                           meta["confidence"], meta["timestamp"],
-                          _clean_text(d.get("site_name"), 100), _clean_text(d.get("notes"), 500)))
+                          _clean_text(d.get("site_name"), 100), _clean_text(d.get("notes"), 500),
+                          (meta.get("explanation") or None) and meta["explanation"][:400]))
         db.execute("INSERT INTO coral_location (record_id, latitude, longitude, sea_surface_temperature) "
                    "VALUES (?, ?, ?, ?)", (rid, meta["latitude"], meta["longitude"], meta["sst"]))
         if current_app.config.get("IMAGE_DB"):       # photos survive a restart of the cloud server
@@ -551,12 +576,15 @@ def _delete_record(rid, owner=None):
     db.execute("DELETE FROM coral_location WHERE record_id = ?", (rid,))
     db.execute("DELETE FROM coral_record WHERE record_id = ?", (rid,))
     db.commit()
-    p = os.path.join(current_app.config["UPLOAD_DIR"], r["image_path"])
-    if os.path.exists(p):
-        os.remove(p)
     if current_app.config.get("IMAGE_DB"):
         db.execute("DELETE FROM image_store WHERE name = ?", (os.path.basename(r["image_path"]),))
         db.commit()
+    p = os.path.join(current_app.config["UPLOAD_DIR"], r["image_path"])
+    try:
+        if os.path.exists(p):
+            os.remove(p)
+    except OSError:          # the file may still be open (being sent to a phone); the record is already deleted
+        current_app.logger.warning("Could not remove %s", p)
     return jsonify(deleted=rid)
 
 
@@ -726,9 +754,49 @@ def admin_stats():
                           "FROM coral_record r JOIN user u ON u.user_id = r.user_id "
                           "WHERE r.review_status <> 'Rejected' GROUP BY u.user_id, u.full_name "
                           "ORDER BY n DESC LIMIT 5")]
+    s.update(_admin_details(db))
     rows = db.query(ADMIN_RECORD_SELECT + " ORDER BY r.upload_date DESC, r.record_id DESC LIMIT 10")
     s["recent"] = [_record_json(r) for r in rows]
     return jsonify(s)
+
+
+def _admin_details(db):
+    """Detailed analytics shown under the dashboard figures: observations per site and sea surface temperature."""
+    rows = db.query(f"SELECT COALESCE(r.site_name, '') AS site, {FINAL} AS label, l.sea_surface_temperature AS sst, "
+                    "r.upload_date FROM coral_record r LEFT JOIN coral_location l ON l.record_id = r.record_id "
+                    "WHERE r.review_status <> 'Rejected'")
+    sites = {}
+    for r in rows:
+        name = (r["site"] or "").strip() or "Site not named"
+        x = sites.setdefault(name, {"site_name": name, "total": 0, "healthy": 0, "bleached": 0, "_sst": [],
+                                    "last_observed": None})
+        x["total"] += 1
+        x["bleached" if r["label"] == "Bleached Coral" else "healthy"] += 1
+        if r["sst"] is not None:
+            x["_sst"].append(float(r["sst"]))
+        when = _fmt_dt(r["upload_date"])
+        if when and (x["last_observed"] is None or str(when) > str(x["last_observed"])):
+            x["last_observed"] = when
+    site_list = []
+    for x in sites.values():
+        ssts = x.pop("_sst")
+        x["average_sst"] = round(sum(ssts) / len(ssts), 2) if ssts else None
+        x["bleached_percent"] = round(100 * x["bleached"] / x["total"], 1)
+        site_list.append(x)
+    site_list.sort(key=lambda x: (-x["total"], x["site_name"]))
+
+    def avg(vals):
+        return round(sum(vals) / len(vals), 2) if vals else None
+    all_sst = [float(r["sst"]) for r in rows if r["sst"] is not None]
+    sst = {"average": avg(all_sst), "minimum": round(min(all_sst), 2) if all_sst else None,
+           "maximum": round(max(all_sst), 2) if all_sst else None,
+           "healthy_average": avg([float(r["sst"]) for r in rows if r["sst"] is not None and r["label"] != "Bleached Coral"]),
+           "bleached_average": avg([float(r["sst"]) for r in rows if r["sst"] is not None and r["label"] == "Bleached Coral"]),
+           "readings": len(all_sst)}
+    reasons = [{"reason": r["review_reason"], "count": int(r["n"])} for r in db.query(
+        "SELECT review_reason, COUNT(*) AS n FROM coral_record WHERE review_reason IS NOT NULL "
+        "GROUP BY review_reason ORDER BY n DESC")]
+    return {"sites": site_list[:10], "sst_summary": sst, "review_reasons": reasons}
 
 
 # ---------------------------------------------------------------- FR8 admin: users
@@ -830,19 +898,22 @@ def admin_records():
 def admin_review_record(rid):
     """Expert review: confirm or correct the model's label (Verified) or reject an unusable image."""
     d = request.get_json(silent=True) or {}
-    status, label = d.get("status"), d.get("label")
+    status, label, reason = d.get("status"), d.get("label"), d.get("reason")
     if status not in REVIEW_STATUSES:
         return _err("Status must be Pending, Verified or Rejected.")
     if status == "Verified" and label not in LABELS:
         return _err("Choose Healthy Coral or Bleached Coral to verify the record.")
+    if status in REVIEW_REASONS and reason not in REVIEW_REASONS[status]:
+        return _err("Choose a reason from the list.")
     db = get_db()
     if not db.query("SELECT record_id FROM coral_record WHERE record_id = ?", (rid,), one=True):
         return _err("Record not found.", 404)
-    db.execute("UPDATE coral_record SET review_status = ?, reviewed_label = ?, review_note = ?, reviewed_at = ? "
-               "WHERE record_id = ?",
-               (status, label if status == "Verified" else None, _clean_text(d.get("note"), 255),
-                None if status == "Pending" else _now(), rid))
-    audit(db, "RECORD_REVIEWED", f"record:{rid}", f"{status} {label or ''}".strip())
+    pending = status == "Pending"
+    db.execute("UPDATE coral_record SET review_status = ?, reviewed_label = ?, review_reason = ?, review_note = ?, "
+               "reviewed_at = ? WHERE record_id = ?",
+               (status, label if status == "Verified" else None, None if pending else reason,
+                None if pending else _clean_text(d.get("note"), 255), None if pending else _now(), rid))
+    audit(db, "RECORD_REVIEWED", f"record:{rid}", f"{status} {label or ''} {reason or ''}".strip())
     db.commit()
     return jsonify(_record_json(db.query(ADMIN_RECORD_SELECT + " WHERE r.record_id = ?", (rid,), one=True)))
 
@@ -880,6 +951,36 @@ def admin_export():
     name = f"coralcare_records_{date.today().isoformat()}.csv"
     return Response("﻿" + buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": f"attachment; filename={name}"})
+
+
+@api.get("/api/admin/report")
+@login_required("admin")
+def admin_report():
+    """Printable PDF report: summary figures, monthly trend, sites, risk areas and all observations."""
+    try:
+        from .report import build_report
+    except ImportError:
+        return _err("PDF reports are not available on this server.", 503)
+    db = get_db()
+    s = _stats()
+    s["total_users"] = int(db.query("SELECT COUNT(*) AS n FROM user", one=True)["n"])
+    s["rejected"] = int(db.query("SELECT COUNT(*) AS n FROM coral_record WHERE review_status = 'Rejected'",
+                                 one=True)["n"])
+    keys = _month_keys()
+    trend = {k: {"month": k, "healthy": 0, "bleached": 0} for k in keys}
+    for r in db.query(f"SELECT r.upload_date, {FINAL} AS label FROM coral_record r WHERE r.review_status <> 'Rejected'"):
+        k = str(_fmt_dt(r["upload_date"]))[:7]
+        if k in trend:
+            trend[k]["bleached" if r["label"] == "Bleached Coral" else "healthy"] += 1
+    s["trend"] = [trend[k] for k in keys]
+    s["zones"] = [z for z in _zones() if z["risk"] != "Low"]
+    s.update(_admin_details(db))
+    records = [_record_json(r) for r in db.query(ADMIN_RECORD_SELECT + " ORDER BY r.upload_date DESC, r.record_id DESC")]
+    pdf = build_report(s, records, datetime.now())
+    audit(db, "REPORT_EXPORTED", None, f"{len(records)} records")
+    db.commit()
+    name = f"coralcare_report_{date.today().isoformat()}.pdf"
+    return Response(pdf, mimetype="application/pdf", headers={"Content-Disposition": f"attachment; filename={name}"})
 
 
 # ---------------------------------------------------------------- FR8 admin: announcements

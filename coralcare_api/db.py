@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS coral_record (
     review_status VARCHAR(20) NOT NULL DEFAULT 'Pending',
     reviewed_label VARCHAR(20),
     review_note VARCHAR(255),
+    review_reason VARCHAR(60),
+    ai_explanation VARCHAR(400),
     reviewed_at DATETIME
 );
 CREATE TABLE IF NOT EXISTS coral_location (
@@ -125,6 +127,8 @@ NEW_COLUMNS = [
     ("coral_record", "reviewed_label", "VARCHAR(20) NULL"),
     ("coral_record", "review_note", "VARCHAR(255) NULL"),
     ("coral_record", "reviewed_at", "DATETIME NULL"),
+    ("coral_record", "review_reason", "VARCHAR(60) NULL"),
+    ("coral_record", "ai_explanation", "VARCHAR(400) NULL"),
     # security improvements (existing accounts count as verified)
     ("user", "email_verified", "TINYINT(1) NOT NULL DEFAULT 1"),
     ("user", "failed_logins", "INT NOT NULL DEFAULT 0"),

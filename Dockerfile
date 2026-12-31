@@ -3,7 +3,7 @@ FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1 \
     UPLOAD_DIR=/tmp/coralcare/uploads \
     CODE_LOG=/tmp/coralcare/codes.log \
-    MODEL_PATH=/app/model/coralcare_mobilenetv2_groupsplit.tflite \
+    MODEL_PATH=/app/model/coralcare_mobilenetv2_finetuned.tflite \
     IMAGE_DB=1 \
     TRUSTED_PROXIES=1 \
     PORT=10000

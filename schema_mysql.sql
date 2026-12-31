@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS coral_record (
     review_status  VARCHAR(20) NOT NULL DEFAULT 'Pending',  -- 'Pending', 'Verified' or 'Rejected'
     reviewed_label VARCHAR(20) NULL,                  -- label confirmed by the administrator
     review_note    VARCHAR(255) NULL,
+    review_reason  VARCHAR(60) NULL,                  -- reason chosen from a fixed list by the administrator
+    ai_explanation VARCHAR(400) NULL,                 -- why the model gave its result, in words
     reviewed_at    DATETIME NULL,
     CONSTRAINT fk_record_user FOREIGN KEY (user_id) REFERENCES `user`(user_id) ON DELETE CASCADE
 ) ENGINE=InnoDB;

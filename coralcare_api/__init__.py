@@ -12,8 +12,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _default_model():
-    """Prefer the improved (fine-tuned) model, then the group-split model, then the earlier model files."""
-    for name in ("coralcare_mobilenetv2_improved.h5", "coralcare_mobilenetv2_groupsplit.h5", "coralcare_mobilenetv2.h5", "coralcare_mobilenetv2.keras"):
+    """Prefer the fine-tuned model (v2), then the improved and group-split models, then the earlier model files."""
+    for name in ("coralcare_mobilenetv2_finetuned.h5", "coralcare_mobilenetv2_improved.h5", "coralcare_mobilenetv2_groupsplit.h5", "coralcare_mobilenetv2.h5", "coralcare_mobilenetv2.keras"):
         path = os.path.join(HERE, "model", name)
         if os.path.exists(path):
             return path
